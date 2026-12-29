@@ -60,8 +60,19 @@ Instead of replying with a message, the bot reacts on the vouch message:
 
 1. Create a bot at https://discord.com/developers/applications
    - "Bot" tab → Add Bot
-   - Turn ON **Message Content Intent**
+   - Turn ON **Message Content Intent** and **Server Members Intent** (recommended)
    - Copy the bot token
+
+   The bot still starts if either intent is off. It checks the portal toggles at
+   startup and works around missing ones:
+   - Without **Message Content**, people vouch with `/vouch`. Prefix commands work
+     as `@Bot ?command`, and the bot won't chime in or run `?syncvouches`.
+   - Without **Server Members**, the bot looks members up through the API when it
+     needs them. It reads gate-role changes from the audit log, which needs the
+     **View Audit Log** permission.
+
+   Force an intent with `ENABLE_MEMBERS_INTENT` / `ENABLE_MESSAGE_CONTENT_INTENT`
+   set to `on` or `off`. The default is `auto`.
 2. Invite it with scope `bot` and permissions: Send Messages, Read Message
    History, View Channels, Add Reactions
 3. `pip install -r requirements.txt`

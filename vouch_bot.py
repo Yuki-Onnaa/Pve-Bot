@@ -829,7 +829,7 @@ async def resync_all_roles():
     updated = 0
     for guild in bot.guilds:
         for uid, rec in user_records(data):
-            member = guild.get_member(int(uid))
+            member = await resolve_member(guild, int(uid))
             if member is None:
                 continue
             checked += 1
@@ -837,7 +837,7 @@ async def resync_all_roles():
             for category in ROLE_THRESHOLDS:
                 if rec.get(category):
                     await update_role_for_user(guild, int(uid), category, notify=False)
-            refreshed = guild.get_member(int(uid))
+            refreshed = await resolve_member(guild, int(uid))
             if refreshed and {r.name for r in refreshed.roles} != before:
                 updated += 1
             await asyncio.sleep(0.35)  # stay well clear of the rate limit
@@ -933,19 +933,31 @@ async def update_top_voucher_roles(announce=True):
             continue
 
         wanted = {int(uid) for uid in winners}
+        # role.members only lists cached members, which without the members
+        # intent is hardly anyone - so also remember who we gave it to.
+        holders_key = str(guild.id)
+        stored = {int(u) for u in load_data().get("_top_voucher_holders", {}).get(holders_key, [])}
+        holding = set()
         try:
-            for member in list(role.members):
-                if member.id not in wanted:
+            stale = {m.id for m in role.members} | stored
+            for uid in stale - wanted:
+                member = await resolve_member(guild, uid)
+                if member is not None and role in member.roles:
                     await member.remove_roles(role, reason="No longer a top voucher")
                     removed.append(member)
                     await asyncio.sleep(0.4)
 
             for uid in wanted:
-                member = guild.get_member(uid)
-                if member is not None and role not in member.roles:
+                member = await resolve_member(guild, uid)
+                if member is None:
+                    continue
+                holding.add(uid)
+                if role not in member.roles:
                     await member.add_roles(role, reason="Top voucher")
                     added.append(member)
                     await asyncio.sleep(0.4)
+            with data_txn() as data:
+                data.setdefault("_top_voucher_holders", {})[holders_key] = sorted(str(u) for u in holding)
         except discord.Forbidden:
             print(f"[TopVoucher] Missing Manage Roles in {guild.name}")
             continue
@@ -1754,7 +1766,7 @@ class HostTicketCloseView(discord.ui.View):
 
         if ticket:
             stage_role = discord.utils.get(guild.roles, name=STAGE_PERMS_ROLE_NAME)
-            member = guild.get_member(ticket["user_id"])
+            member = await resolve_member(guild, ticket["user_id"])
             removed = False
             if stage_role is not None and member is not None and stage_role in member.roles:
                 try:
@@ -2305,7 +2317,7 @@ async def end_stale_host_sessions(guild):
         # It really ended when the channel last emptied, not when the sweep noticed.
         clear_stage_tracking(uid, ended_at=last_host.get("emptied_at"))
         await announce_event_ended(guild, uid, last_host)
-        member = guild.get_member(int(uid))
+        member = await resolve_member(guild, int(uid))
         if member is not None:
             await revoke_stage_perms(guild, member, reason=f"Hosted event auto-ended ({reason})")
         await log_audit(f"Auto-ended <@{uid}>'s **{last_host.get('event', 'event')}** - {reason}.")
@@ -2394,7 +2406,84 @@ intents = discord.Intents.default()
 intents.message_content = True
 intents.members = True
 
-bot = commands.Bot(command_prefix="?", intents=intents, help_command=None)
+
+def _intent_setting(name):
+    """ENABLE_MEMBERS_INTENT / ENABLE_MESSAGE_CONTENT_INTENT: "on", "off" or
+    "auto" (default). Auto asks Discord at startup whether the developer portal
+    toggle is on, so the bot still connects when a privileged intent is taken
+    away instead of crashing on login."""
+    value = os.getenv(name, "auto").strip().lower()
+    if value in ("1", "true", "yes", "on"):
+        return True
+    if value in ("0", "false", "no", "off"):
+        return False
+    return None
+
+
+class OverseerBot(commands.Bot):
+    async def setup_hook(self):
+        await configure_privileged_intents()
+
+
+bot = OverseerBot(command_prefix="?", intents=intents, help_command=None)
+
+
+def has_members_intent():
+    return bot.intents.members
+
+
+def has_message_content_intent():
+    return bot.intents.message_content
+
+
+async def configure_privileged_intents():
+    """Runs after login and before the gateway connects, so whatever is
+    switched off here is what Discord gets asked for."""
+    want_members = _intent_setting("ENABLE_MEMBERS_INTENT")
+    want_content = _intent_setting("ENABLE_MESSAGE_CONTENT_INTENT")
+    if want_members is None or want_content is None:
+        try:
+            flags = (await bot.application_info()).flags
+            if want_members is None:
+                want_members = flags.gateway_guild_members or flags.gateway_guild_members_limited
+            if want_content is None:
+                want_content = flags.gateway_message_content or flags.gateway_message_content_limited
+        except Exception as e:
+            print(f"[Intents] Couldn't read the app's intent settings ({e!r}) - asking for both")
+            want_members = True if want_members is None else want_members
+            want_content = True if want_content is None else want_content
+
+    state = bot._connection
+    state._intents.members = bool(want_members)
+    state._intents.message_content = bool(want_content)
+    if not want_members:
+        # Chunking needs the members intent; without it, only members seen in
+        # voice channels or interactions get cached.
+        state._chunk_guilds = False
+        state.member_cache_flags = discord.MemberCacheFlags.from_intents(state._intents)
+    print(
+        f"[Intents] Server Members: {'on' if want_members else 'OFF'} | "
+        f"Message Content: {'on' if want_content else 'OFF'}"
+    )
+    if not want_members:
+        print("[Intents] Members intent off - looking members up on demand, role changes read from the audit log")
+    if not want_content:
+        print("[Intents] Message Content off - use /vouch, and @mention the bot for ? commands")
+
+
+async def resolve_member(guild, user_id):
+    """Cached member, else a REST lookup. Without the members intent the cache
+    only holds people seen in voice or via interactions, so get_member alone
+    misses almost everyone."""
+    if guild is None or user_id is None:
+        return None
+    member = guild.get_member(int(user_id))
+    if member is not None:
+        return member
+    try:
+        return await guild.fetch_member(int(user_id))
+    except (discord.NotFound, discord.HTTPException):
+        return None
 
 
 @tasks.loop(seconds=30)
@@ -2450,6 +2539,32 @@ async def on_member_update(before, after):
                 await update_role_for_user(after.guild, after.id, category, notify=has)
             except Exception as e:
                 print(f"[Roles] Gate role update failed for {after.id} ({category}): {e}")
+
+
+@bot.event
+async def on_audit_log_entry_create(entry):
+    """Without the members intent Discord stops sending member updates, so
+    on_member_update never fires. Role changes still show up in the audit log
+    (needs the bot's View Audit Log permission) - react to gate roles there."""
+    if has_members_intent() or entry.action != discord.AuditLogAction.member_role_update:
+        return
+    target_id = getattr(entry.target, "id", None)
+    if target_id is None:
+        return
+    added = list(getattr(entry.changes.after, "roles", None) or [])
+    removed = list(getattr(entry.changes.before, "roles", None) or [])
+    changes = [(r, True) for r in added] + [(r, False) for r in removed]
+    for role, gained in changes:
+        categories = []
+        if HOSTER_GATE_ROLE_ID and role.id == HOSTER_GATE_ROLE_ID:
+            categories.append(HOSTER_GATE_CATEGORY)
+        name = getattr(role, "name", None)
+        categories += [c for c, gate in CATEGORY_GATE_ROLE_NAMES.items() if name and gate == name]
+        for category in categories:
+            try:
+                await update_role_for_user(entry.guild, target_id, category, notify=gained)
+            except Exception as e:
+                print(f"[Roles] Gate role update failed for {target_id} ({category}): {e}")
 
 
 # ─────────────────────────────────────────────────────────────
@@ -2588,9 +2703,21 @@ def snapshot_guild(guild):
     }
 
 
+def merge_role_members(previous, cached):
+    """Without the members intent role.members only lists cached people, so a
+    fresh snapshot would forget almost everyone - keep the last known holders."""
+    if has_members_intent():
+        return cached
+    return sorted(set(previous or []) | set(cached))
+
+
 async def take_backup_snapshot(guild):
     snap = snapshot_guild(guild)
     with data_txn() as data:
+        old = (data.get("_backup_snapshot") or {}).get("role_members", {})
+        snap["role_members"] = {
+            rid: merge_role_members(old.get(rid), ids) for rid, ids in snap["role_members"].items()
+        }
         data["_backup_snapshot"] = snap
     return snap
 
@@ -2601,7 +2728,7 @@ def build_overwrites(guild, snap_overwrites, role_id_map):
         if ow["target_type"] == "role":
             target = role_id_map.get(ow["target_id"]) or guild.get_role(int(ow["target_id"]))
         else:
-            target = guild.get_member(int(ow["target_id"]))
+            target = guild.get_member(int(ow["target_id"])) or discord.Object(id=int(ow["target_id"]))
         if target is None:
             continue
         allow = discord.Permissions(ow["allow"])
@@ -2639,7 +2766,7 @@ async def restore_missing(guild, snapshot):
             continue
 
         for member_id in snap_role_members.get(r["id"], []):
-            member = guild.get_member(int(member_id))
+            member = await resolve_member(guild, int(member_id))
             if member is None:
                 continue
             try:
@@ -2725,7 +2852,7 @@ async def find_audit_actor(guild, action, target_id, within_seconds=5):
 
 
 async def handle_suspected_nuke(guild, user):
-    member = guild.get_member(user.id)
+    member = await resolve_member(guild, user.id)
     stripped = []
     if member is not None and guild.me is not None:
         dangerous = [
@@ -2760,21 +2887,29 @@ async def handle_suspected_nuke(guild, user):
     await log_audit(warning)
 
     notified = set()
-    if guild.owner:
-        notified.add(guild.owner.id)
+    owner = await resolve_member(guild, guild.owner_id)
+    if owner:
+        notified.add(owner.id)
         try:
-            await guild.owner.send(warning)
+            await owner.send(warning)
         except discord.HTTPException:
             pass
-    for m in guild.members:
-        if m.id in notified or m.bot:
+    manager_roles = [r for r in guild.roles if r.name == BOT_MANAGER_ROLE_NAME or r.id in BOT_MANAGER_ROLE_IDS]
+    # The member cache is near-empty without the members intent, so also try
+    # whoever held a Bot Manager role in the last backup snapshot.
+    candidates = {m.id for r in manager_roles for m in r.members}
+    snap_members = (snapshot or {}).get("role_members", {})
+    for r in manager_roles:
+        candidates.update(int(u) for u in snap_members.get(str(r.id), []))
+    for uid in candidates - notified:
+        m = await resolve_member(guild, uid)
+        if m is None or m.bot or not any(r in m.roles for r in manager_roles):
             continue
-        if any(r.name == BOT_MANAGER_ROLE_NAME or r.id in BOT_MANAGER_ROLE_IDS for r in m.roles):
-            notified.add(m.id)
-            try:
-                await m.send(warning)
-            except discord.HTTPException:
-                pass
+        notified.add(m.id)
+        try:
+            await m.send(warning)
+        except discord.HTTPException:
+            pass
 
 
 def get_antinuke_whitelist_ids(data=None):
@@ -2828,7 +2963,7 @@ async def on_guild_role_create(role):
         roles.append(r)
         snap["roles"] = roles
         role_members = snap.get("role_members", {})
-        role_members[r["id"]] = [str(m.id) for m in role.members]
+        role_members[r["id"]] = merge_role_members(role_members.get(r["id"]), [str(m.id) for m in role.members])
         snap["role_members"] = role_members
         data["_backup_snapshot"] = snap
 
@@ -3041,7 +3176,7 @@ async def on_stage_instance_delete(stage_instance):
     clear_stage_tracking(host_uid)
     await announce_event_ended(guild, host_uid, last_host)
 
-    member = guild.get_member(int(host_uid))
+    member = await resolve_member(guild, int(host_uid))
     if member is None:
         return
     removed = await revoke_stage_perms(guild, member, reason="Their stage ended")
@@ -3158,6 +3293,8 @@ async def maybe_chime_in(message):
 
     if message.channel.id != CHIME_IN_CHANNEL_ID:
         return
+    if not has_message_content_intent():
+        return  # chat history reads as blank without the Message Content intent
     if not is_chat_enabled():
         return
     if message.content.startswith(bot.command_prefix):
@@ -3207,12 +3344,43 @@ async def maybe_chime_in(message):
             pass
 
 
+async def apply_vouch(guild, author, category, event_name, target_ids, message_id=None):
+    """Records a vouch from a channel message or /vouch, then logs it and
+    refreshes leaderboards and rank roles. Returns (recorded, cooldown, self_dropped)."""
+    with data_txn() as data:
+        recorded_ids, cooldown_ids, self_dropped = record_vouch(
+            data, target_ids, author.id, category, event_name, author_name=author.display_name
+        )
+        if message_id is not None:
+            remember_message_vouch_targets(data, message_id, recorded_ids)
+
+    if recorded_ids:
+        points = get_event_points(category, event_name, data)
+        targets_str = " ".join(f"<@{t}>" for t in recorded_ids)
+        await log_audit(
+            f"**{CATEGORY_NAMES[category]} - {event_name}** (+{points} pts each)\n"
+            f"By: <@{author.id}> → {targets_str}"
+        )
+        await refresh_live_leaderboards()
+        for target_id in recorded_ids:
+            await update_role_for_user(guild, target_id, category)
+    return recorded_ids, cooldown_ids, self_dropped
+
+
 @bot.event
 async def on_message(message):
     if message.author.bot:
         return
 
     if bot.user.mentioned_in(message) and not message.mention_everyone:
+        # "@Bot ?command" runs the command - Discord always shows the bot the
+        # text of messages that mention it, so this works without the Message
+        # Content intent, unlike a bare "?command".
+        stripped = re.sub(rf"^\s*<@!?{bot.user.id}>\s*", "", message.content)
+        if stripped.startswith("?") and len(stripped) > 1:
+            message.content = stripped
+            await process_message_commands(message)
+            return
         if not is_chat_enabled():
             return
         await handle_chat_mention(message)
@@ -3251,33 +3419,15 @@ async def on_message(message):
             target_ids = [int(uid) for uid in MENTION_PATTERN.findall(mentions_block)]
 
     if handled:
-        # Parsing/validation above is pure (no awaits), so it's fine outside the
-        # lock. The actual record+save has to happen atomically together though.
-        with data_txn() as data:
-            recorded_ids, cooldown_ids, self_dropped = record_vouch(
-                data, target_ids, message.author.id, category, event_name, author_name=message.author.display_name
-            )
-            remember_message_vouch_targets(data, message.id, recorded_ids)
-
-        if self_dropped and not recorded_ids and not cooldown_ids:
-            await message.add_reaction("🚫")
-            return
+        recorded_ids, cooldown_ids, self_dropped = await apply_vouch(
+            message.guild, message.author, category, event_name, target_ids, message_id=message.id
+        )
         if self_dropped:
             await message.add_reaction("🚫")
         if cooldown_ids:
             await message.add_reaction("⏳")
-
         if recorded_ids:
             await message.add_reaction("✅")
-            points = get_event_points(category, event_name, data)
-            targets_str = " ".join(f"<@{t}>" for t in recorded_ids)
-            await log_audit(
-                f"**{CATEGORY_NAMES[category]} - {event_name}** (+{points} pts each)\n"
-                f"By: <@{message.author.id}> → {targets_str}"
-            )
-            await refresh_live_leaderboards()
-            for target_id in recorded_ids:
-                await update_role_for_user(message.guild, target_id, category)
         return
 
     await process_message_commands(message)
@@ -4031,6 +4181,15 @@ async def revertbackfill_error(ctx, error):
 @commands.has_permissions(manage_guild=True)
 async def syncvouches(ctx):
     """Scan all three vouch channels' full history and rebuild all vouch data."""
+    if not has_message_content_intent():
+        # Every old message would read as blank and the rebuild would wipe
+        # everyone's vouches.
+        await ctx.send(
+            "⚠️ Can't scan history right now - the bot doesn't have the Message Content intent, "
+            "so every old message reads as blank and a rebuild would wipe all vouches. "
+            "Turn the intent back on in the Developer Portal first."
+        )
+        return
     channels = {
         "pve": ctx.guild.get_channel(PVE_CHANNEL_ID),
         "security": ctx.guild.get_channel(SECURITY_CHANNEL_ID),
@@ -4585,6 +4744,85 @@ async def slash_addvouch(
         f"Added **{event}** ×{count} to {member.mention} - now {round(record['total_points'], 1)} "
         f"{CATEGORY_NAMES[cat]} points."
     )
+
+
+async def vouch_event_autocomplete(interaction: discord.Interaction, current: str):
+    category = CHANNEL_CATEGORY.get(interaction.channel_id, "pve")
+    events = get_events(category)
+    matches = [e for e in events if current.lower() in e.lower()][:25]
+    return [app_commands.Choice(name=f"{e} ({events[e]['points']} pts)", value=e) for e in matches]
+
+
+def resolve_vouch_event(category, text):
+    events = get_events(category)
+    if text in events:
+        return text
+    lowered = {e.lower(): e for e in events}
+    if text.strip().lower() in lowered:
+        return lowered[text.strip().lower()]
+    if category == "pve":
+        event = parse_pve_event(text)
+    else:
+        event = (PHRASE_ALIASES.get(normalize(text)) or (None, None))[1]
+    return event if event in events else None
+
+
+@bot.tree.command(name="vouch", description="Vouch for people - use it in the Host, Security or Support vouch channel")
+@app_commands.describe(
+    event="What you're vouching them for",
+    user="Who you're vouching",
+    user2="Another person (optional)",
+    user3="Another person (optional)",
+    user4="Another person (optional)",
+    user5="Another person (optional)",
+)
+@app_commands.autocomplete(event=vouch_event_autocomplete)
+async def slash_vouch(
+    interaction: discord.Interaction,
+    event: str,
+    user: discord.Member,
+    user2: discord.Member = None,
+    user3: discord.Member = None,
+    user4: discord.Member = None,
+    user5: discord.Member = None,
+):
+    # Works the same as typing "vouch @user <event>" in the channel, but doesn't
+    # need the Message Content intent to read it.
+    category = CHANNEL_CATEGORY.get(interaction.channel_id)
+    if category is None:
+        channels = " ".join(f"<#{cid}>" for cid in CHANNEL_CATEGORY)
+        await interaction.response.send_message(f"Use /vouch in a vouch channel: {channels}", ephemeral=True)
+        return
+    event_name = resolve_vouch_event(category, event)
+    if event_name is None:
+        await interaction.response.send_message(
+            f"`{event}` isn't a {CATEGORY_NAMES[category]} event - pick one from the list.", ephemeral=True
+        )
+        return
+    members = []
+    for m in (user, user2, user3, user4, user5):
+        if m is not None and not m.bot and m.id not in {x.id for x in members}:
+            members.append(m)
+    if not members:
+        await interaction.response.send_message("You can't vouch for bots.", ephemeral=True)
+        return
+
+    await interaction.response.defer()
+    recorded, cooldown, self_dropped = await apply_vouch(
+        interaction.guild, interaction.user, category, event_name, [m.id for m in members]
+    )
+    lines = []
+    if recorded:
+        points = get_event_points(category, event_name)
+        lines.append(
+            f"✅ {interaction.user.mention} vouched {' '.join(f'<@{t}>' for t in recorded)} "
+            f"for **{event_name}** (+{points} pts each)"
+        )
+    if cooldown:
+        lines.append(f"⏳ Still on cooldown: {' '.join(f'<@{t}>' for t in cooldown)}")
+    if self_dropped:
+        lines.append("🚫 You can't vouch for yourself.")
+    await interaction.followup.send("\n".join(lines) or "Nothing was recorded.")
 
 
 @bot.tree.command(name="resyncroles", description="Recheck everyone's rank roles (admin only)")

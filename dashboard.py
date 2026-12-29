@@ -321,15 +321,54 @@ def resolve_user(uid):
                     break
             user = member or bot.get_user(int(uid))
             if user is not None:
-                info = {
-                    "name": getattr(user, "display_name", None) or user.name,
-                    "avatar": str(user.display_avatar.url) if getattr(user, "display_avatar", None) else "",
-                    "resolved": True,
-                }
+                info = _user_info(user)
                 _name_cache[uid] = info
+            else:
+                _queue_name_fetch(bot, uid)
         except (ValueError, AttributeError):
             pass
     return info
+
+
+def _user_info(user):
+    return {
+        "name": getattr(user, "display_name", None) or user.name,
+        "avatar": str(user.display_avatar.url) if getattr(user, "display_avatar", None) else "",
+        "resolved": True,
+    }
+
+
+_name_pending = set()
+_name_failed = {}
+_name_fetch_limit = None
+
+
+def _queue_name_fetch(bot, uid):
+    """Without the members intent the bot's cache misses most people, so look
+    the name up over the API in the background - pages show the ID until it
+    lands rather than waiting on dozens of API calls."""
+    if uid in _name_pending or len(_name_pending) >= 200:
+        return
+    if time.time() - _name_failed.get(uid, 0) < 600:
+        return
+    _name_pending.add(uid)
+
+    async def fetch():
+        import asyncio
+        global _name_fetch_limit
+        if _name_fetch_limit is None:
+            _name_fetch_limit = asyncio.Semaphore(3)
+        try:
+            async with _name_fetch_limit:
+                user = await bot.fetch_user(int(uid))
+            _name_cache[uid] = _user_info(user)
+        except Exception:
+            _name_failed[uid] = time.time()
+        finally:
+            _name_pending.discard(uid)
+
+    if run_on_bot(fetch()) is None:
+        _name_pending.discard(uid)
 
 def rank_progress(category, points, vouches, data=None):
     """Current rank role, next rank and how far along the user is."""
@@ -529,6 +568,42 @@ def discord_get(path, token):
     with urllib.request.urlopen(req, timeout=15) as res:
         return json.loads(res.read().decode())
 
+_member_lookups = {}
+MEMBER_LOOKUP_TTL = 120
+_LOOKUP_FAILED = object()
+
+
+def lookup_member(guild, user_id):
+    """Cached member, else a short-lived cache of an API lookup. Without the
+    members intent guild.get_member misses nearly everyone. Returns None if
+    they're not in the server, _LOOKUP_FAILED if Discord couldn't be asked."""
+    member = guild.get_member(int(user_id))
+    if member is not None:
+        return member
+    key = (guild.id, int(user_id))
+    hit = _member_lookups.get(key)
+    if hit and time.time() - hit[0] < MEMBER_LOOKUP_TTL:
+        return hit[1]
+
+    async def fetch():
+        try:
+            return await guild.fetch_member(int(user_id))
+        except discord.NotFound:
+            return None
+
+    future = run_on_bot(fetch())
+    if future is None:
+        return _LOOKUP_FAILED
+    try:
+        member = future.result(timeout=5)
+    except Exception:
+        return _LOOKUP_FAILED
+    _member_lookups[key] = (time.time(), member)
+    if len(_member_lookups) > 2000:
+        _member_lookups.clear()
+    return member
+
+
 def live_admin_guild_ids(user_id, guild_ids):
     """Re-checks Administrator/owner status against the bot's live guild cache -
     free and in-memory (no Discord API call), kept current in real time by the
@@ -547,7 +622,10 @@ def live_admin_guild_ids(user_id, guild_ids):
         if guild is None:
             continue
         any_resolved = True
-        member = guild.get_member(int(user_id))
+        member = lookup_member(guild, user_id)
+        if member is _LOOKUP_FAILED:
+            still_valid.append(gid)  # Discord didn't answer - do not lock out over a hiccup
+            continue
         if member is None:
             continue
         if member.id == guild.owner_id or member.guild_permissions.administrator:
@@ -595,8 +673,8 @@ def is_whitelist_manager():
         guild = bot.get_guild(int(g["id"]))
         if guild is None:
             continue
-        member = guild.get_member(int(session["user"]["id"]))
-        if member and any(r.id == WHITELIST_MANAGER_ROLE_ID for r in member.roles):
+        member = lookup_member(guild, session["user"]["id"])
+        if member and member is not _LOOKUP_FAILED and any(r.id == WHITELIST_MANAGER_ROLE_ID for r in member.roles):
             return True
     return False
 
